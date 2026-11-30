@@ -5,9 +5,17 @@
 
 .DESCRIPTION
     This tool analyzes the PatchDownloader.log (from SCCM/WSUS) and identifies updates
-    that failed to download with HTTP 404 errors or related failure conditions.
+    that failed to download with HTTP 404 errors.
+    A failure is only counted from the final "Download <url> to <tmp> returns 404" line
+    (retry HTTP_STATUS_NOT_FOUND lines are ignored). Each failed URL is correlated to its
+    UpdateID through the earlier "Download destination" / "Contentsource" lines. If a
+    PatchDownloader.lo_ (rolled-over log) exists beside the log, it is read first.
+    With -SMS, unmapped URLs are resolved via the SHA1 content hash using WMI
+    (SMS_CIContentFiles -> SMS_CIToContent -> SMS_SoftwareUpdate). Failures that still
+    cannot be resolved are reported as "Unresolved".
     It then cross-references those UpdateIDs with Patch My PC's publishing history
-    to produce a detailed failure report.
+    to produce a detailed failure report (columns: UpdateID, Title, Date, Version,
+    Severity, Source, ContentUrl, ContentHash).
 
     Defaults:
       - LogFile: C:\Program Files\SMS_CCM\Logs\PatchDownloader.log
@@ -364,7 +372,17 @@ else {
 
 try {
     Write-Log "Reading log file..." -Level Verbose
-    $logLines = Get-Content -Path $LogFile -ErrorAction Stop
+    # ConfigMgr rolls a full log to PatchDownloader.lo_; read it first to keep chronological order
+    $rolledLog = Join-Path (Split-Path -Parent $LogFile) "PatchDownloader.lo_"
+    $logLines = @()
+    if (Test-Path $rolledLog) {
+        $logLines += @(Get-Content -Path $rolledLog -ErrorAction Stop)
+        Write-Log "Included rolled-over log: $rolledLog" -Level Verbose
+    }
+    else {
+        Write-Log "No PatchDownloader.lo_ found beside the log; not included." -Level Verbose
+    }
+    $logLines += @(Get-Content -Path $LogFile -ErrorAction Stop)
     if ($logLines.Count -eq 0) {
         Write-Log "Log file is empty" -Level Warning
     }
@@ -378,42 +396,95 @@ catch {
 }
 
 Write-Log "Parsing log file for failed downloads..." -Level Verbose
-$updates = @{}
-$updateIdPattern = 'Download destination\s*=\s*.*?\\(?<UpdateID>[0-9a-fA-F-]+)\.1\\'
-$currentUpdateID = $null
+$updateIdPattern = 'Download destination\s*=\s*.*?\\(?<UpdateID>[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})\.\d+\\'
+$pendingUpdateID = $null
+$urlToUpdate = @{}
+$failedUrls = [ordered]@{}   # URL -> UpdateID (or $null if unmapped)
 
-for ($i = 0; $i -lt $logLines.Count; $i++) {
-    $line = $logLines[$i]
-
-    # Detect "Download destination" and extract UpdateID
+# Destination and Contentsource are logged on the main thread, 404s on worker threads,
+# so correlate by URL rather than by position or thread.
+foreach ($line in $logLines) {
     if ($line -match $updateIdPattern) {
-        $currentUpdateID = $matches['UpdateID']
-        if (-not $updates.ContainsKey($currentUpdateID)) {
-            $updates[$currentUpdateID] = @{
-                Failed = $false
-                Lines  = @($line)
-            }
-        }
+        $pendingUpdateID = $matches['UpdateID']
     }
-
-    # Detect failure patterns
-    if ($line -match 'HTTP_STATUS_NOT_FOUND' -or $line -match 'returns 404') {
-
-        if ($currentUpdateID) {
-            $updates[$currentUpdateID]['Failed'] = $true
-            $updates[$currentUpdateID]['Lines'] += $line
+    elseif ($line -match 'Contentsource\s*=\s*(?<Url>\S+)') {
+        if ($pendingUpdateID) { $urlToUpdate[$matches['Url']] = $pendingUpdateID }
+        $pendingUpdateID = $null
+    }
+    elseif ($line -match 'Download\s+(?<Url>\S+)\s+to\s+.+\s+returns 404') {
+        $u = $matches['Url']
+        if (-not $failedUrls.Contains($u)) {
+            $failedUrls[$u] = $urlToUpdate[$u]
         }
     }
 }
 
-$failedUpdates = $updates.GetEnumerator() | Where-Object { $_.Value.Failed -eq $true }
-Write-Log "Found $($failedUpdates.Count) failed downloads" -Level Verbose
+function Get-UrlHash {
+    param([string]$Url)
+    [System.IO.Path]::GetFileNameWithoutExtension(($Url -split '[?#]')[0])
+}
 
-if ($failedUpdates.Count -eq 0) {
+Write-Log "Found $($failedUrls.Count) failed download URL(s)" -Level Verbose
+
+if ($failedUrls.Count -eq 0) {
     Write-Host "No failed downloads found in log."
     Write-Log "No failed downloads found in log." -Level Info
     exit 0
 }
+
+# Resolve unmapped URLs via WMI using the content hash
+if ($SMS -and $siteCode) {
+    $ns = "root\SMS\site_$siteCode"
+    foreach ($u in @($failedUrls.Keys | Where-Object { -not $failedUrls[$_] })) {
+        $hash = Get-UrlHash $u
+        $contentId = $null
+        $ciId = $null
+        Write-Log "Resolving unmapped URL via hash SHA1:$hash" -Level Verbose
+        try {
+            $f = Get-CimInstance -Namespace $ns -ClassName SMS_CIContentFiles -Filter "FileHash = 'SHA1:$hash'" -ErrorAction Stop | Select-Object -First 1
+            if ($f) { $contentId = $f.ContentID }
+        } catch {
+            Write-Log "SMS_CIContentFiles query failed for hash $($hash): $($_.Exception.Message)" -Level Warning
+        }
+        if ($contentId) {
+            try {
+                $c = Get-CimInstance -Namespace $ns -ClassName SMS_CIToContent -Filter "ContentID = $contentId" -ErrorAction Stop | Select-Object -First 1
+                if ($c) { $ciId = $c.CI_ID }
+            } catch {
+                Write-Log "SMS_CIToContent query failed for ContentID $($contentId): $($_.Exception.Message)" -Level Warning
+            }
+        }
+        if ($ciId) {
+            try {
+                $su = Get-CimInstance -Namespace $ns -ClassName SMS_SoftwareUpdate -Filter "CI_ID = $ciId" -ErrorAction Stop | Select-Object -First 1
+                if ($su) {
+                    $failedUrls[$u] = $su.CI_UniqueID
+                    Write-Log "Resolved $u to UpdateID $($su.CI_UniqueID)" -Level Verbose
+                }
+            } catch {
+                Write-Log "SMS_SoftwareUpdate query failed for CI_ID $($ciId): $($_.Exception.Message)" -Level Warning
+            }
+        }
+    }
+}
+
+# One row per UpdateID; each unresolved URL keeps its own row
+$failedUpdates = @()
+$unresolvedUrls = @()
+$byId = [ordered]@{}
+foreach ($u in $failedUrls.Keys) {
+    $uid = $failedUrls[$u]
+    if ($uid) {
+        if (-not $byId.Contains($uid)) {
+            $byId[$uid] = [PSCustomObject]@{ Key = $uid; Url = $u; Hash = (Get-UrlHash $u) }
+            $failedUpdates += $byId[$uid]
+        }
+    }
+    else {
+        $unresolvedUrls += $u
+    }
+}
+Write-Log "Failed updates: $($failedUpdates.Count) resolved, $($unresolvedUrls.Count) unresolved" -Level Verbose
 
 Write-Host "Failed Downloads Found:`n"
 Write-Log "Processing failed updates..." -Level Verbose
@@ -451,6 +522,8 @@ foreach ($update in $failedUpdates) {
         Version  = if ($match) { $match.Version } else { "" }
         Severity = if ($match) { $match.Severity } else { "" }
         Source   = if ($match -and $wmiData) { "CSV + WMI" } elseif ($match) { "CSV" } elseif ($wmiData) { "WMI" } else { "None" }
+        ContentUrl  = $update.Url
+        ContentHash = $update.Hash
     }
 
     $results += $obj
@@ -461,9 +534,39 @@ foreach ($update in $failedUpdates) {
     Write-Host "  Version: $($obj.Version)"
     Write-Host "  Severity: $($obj.Severity)"
     Write-Host "  Source: $($obj.Source)"
+    Write-Host "  ContentUrl : $($obj.ContentUrl)"
+    Write-Host "  ContentHash: $($obj.ContentHash)"
     Write-Host ""
     
     Write-Log "Processed UpdateID: $id | Title: $($obj.Title) | Source: $($obj.Source)" -Level Verbose
+}
+
+foreach ($u in $unresolvedUrls) {
+    $obj = [PSCustomObject]@{
+        UpdateID    = "Unresolved"
+        Title       = "Not found"
+        Date        = ""
+        Version     = ""
+        Severity    = ""
+        Source      = "None"
+        ContentUrl  = $u
+        ContentHash = (Get-UrlHash $u)
+    }
+    $results += $obj
+
+    Write-Host "UpdateID: Unresolved"
+    Write-Host "  Title : Not found"
+    Write-Host "  Source: None"
+    Write-Host "  ContentUrl : $($obj.ContentUrl)"
+    Write-Host "  ContentHash: $($obj.ContentHash)"
+    Write-Host ""
+    Write-Log "Unresolved failure: $u" -Level Warning
+}
+
+if ($unresolvedUrls.Count -gt 0) {
+    Write-Host "Some failures could not be mapped to an UpdateID."
+    Write-Host "Re-run with -SMS on the site server, or include PatchDownloader.lo_ in the ZIP."
+    Write-Host ""
 }
 
 # Export to file if requested

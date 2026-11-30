@@ -46,12 +46,16 @@
     Get-CimInstance -ClassName SMS_SoftwareUpdate -Namespace "root\SMS\site_$SiteCode" -Filter "CI_UniqueID = '$UpdateID'"
     ```
   - If CSV is missing, script continues with WMI data only.
-- Failure detection is based on `HTTP_STATUS_NOT_FOUND` or `returns 404` in log lines.
+- Failure detection: only the final `Download <url> to <tmp> returns 404` line counts as a failure. Retry lines (`HTTP_STATUS_NOT_FOUND`, "can still retry") are ignored.
+- `PatchDownloader.lo_` (the rolled-over log) is read first when it exists beside the log (default, `-LogFile`, `-SMS`, and `-ZipFile` modes).
+- UpdateID matching: `Download destination` is linked to `Contentsource` (pending UpdateID -> URL), and the failing URL is looked up in that map. Thread IDs are not used.
+- In `-SMS` mode, unmapped URLs are resolved by SHA1 hash (the URL file name) via `SMS_CIContentFiles` -> `SMS_CIToContent` -> `SMS_SoftwareUpdate`.
+- Failures that cannot be resolved are reported as `UpdateID = Unresolved` (never dropped); use `-SMS` or include `PatchDownloader.lo_` in the ZIP.
 
 ## Output
 - Console summary of failed updates.
 - Optional CSV export with columns:
-  - `UpdateID`, `Title`, `Date`, `Version`, `Severity`, `Source` (CSV, WMI, or both).
+  - `UpdateID`, `Title`, `Date`, `Version`, `Severity`, `Source` (CSV, WMI, both, or None), `ContentUrl`, `ContentHash`.
 
 ## Notes
 - When SMS mode is enabled, WMI data is merged with CSV if available.
